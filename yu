@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Chuva de Artistas 3D - Versão Kanji</title>
+    <style>
+        body { 
+            margin: 0; 
+            overflow: hidden; 
+            background-color: #00aecd; 
+            font-family: 'Segoe UI', sans-serif; 
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            /* O cursor será substituído dinamicamente pelo JS */
+        }
+        canvas {
+            display: block;
+            touch-action: none; 
+        }
+    </style>
+    <!-- Importando Three.js via CDN -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+</head>
+<body>
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+        // --- Constantes Globais de Exportação ---
+        const EXPORT_WIDTH = 1080; 
+        const EXPORT_HEIGHT = 1920; 
+        const EXPORT_ASPECT = EXPORT_WIDTH / EXPORT_HEIGHT;
+        
+        // --- Constantes da Cena ---
+        const WIND_VELOCITY_X_BASE = -0.15; 
+        const RAIN_RANGE = 180; 
+        
+        // --- Configurações de Interação ---
+        // Aumentei o raio para que o "sopro" seja sentido de mais longe
+        const INTERACTION_RADIUS = 60; 
+        // Força do empurrão
+        const MAX_WIND_FORCE = 8.0;    
+        
+        // --- Variáveis Globais ---
+        let scene, camera, renderer, controls;
+        let rainDrops = [];
+        let ripples = [];
+        let splashes = [];
+        let emitters = []; // Array de emissores fixos
+        let singleSegmentTemplate = null; 
+        
+        // --- Configuração de Frequência (Frames) ---
+        const FRAMES_PER_DROP_IDLE = 90;  
+        // Ajustado de 15 para 30 quadros (~500ms a 60fps) para reduzir o exagero
+        const FRAMES_PER_DROP_STORM = 30; 
+        
+        const raycaster = new THREE.Raycaster();
+        const mouse = new THREE.Vector2();
+        const floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0); 
+        
+        // Variáveis de Controle do Mouse
+        const mouseWorldPos = new THREE.Vector3(); // Posição 3D aproximada do mouse no ar
+        const mousePlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -100); // Plano imaginário na altura Y=100
+        let hasMouseMoved = false;
+
+        // --- DEFINIÇÃO DAS CLASSES (Devem vir antes do init) ---
+
+        // Classe Emitter (Goteira Fixa)
+        class RainEmitter {
+            constructor(x, z) {
+                this.x = x;
+                this.z = z;
+                this.timer = Math.floor(Math.random() * FRAMES_PER_DROP_IDLE);
+            }
+
+            update(currentInterval) {
+                this.timer++;
+                
+                if (this.timer >= currentInterval) {
+                    this.timer = 0;
+                    return true; 
+                }
+                return false;
+            }
+        }
+
+        class RainDrop {
+            constructor(x, z, forcedIntensity = null) {
+                if (!singleSegmentTemplate) return;
+
+                this.intensity = forcedIntensity || Math.floor(Math.random() * 3) + 1;
+                this.segments = [];
+                this.isDead = false;
+
+                const yStart = Math.random() * 150 + 120;
+                const segmentHeight = singleSegmentTemplate.userData.segmentHeight;
+                const verticalSpacing = segmentHeight * 2.5; 
+
+                this.baseSpeed = (Math.random() * 0.3 + 0.3); 
+                const baseGravity = 0.005; 
+
+                for (let i = 0; i < this.intensity; i++) {
+                    // Clona o material também para permitir rotação individual sem afetar o template
+                    const material = singleSegmentTemplate.material.clone();
+                    const segmentMesh = new THREE.Sprite(material);
+                    segmentMesh.scale.copy(singleSegmentTemplate.scale);
+                    
+                    segmentMesh.position.set(
+                        x, 
+                        yStart + i * verticalSpacing,      
+                        z
+                    );
+
+                    segmentMesh.userData = {
+                        speed: this.baseSpeed + (this.intensity - i) * 0.02, 
+                        gravity: baseGravity,
+                        windX: WIND_VELOCITY_X_BASE, 
+                        windZ: 0, 
+                    };
+
+                    scene.add(segmentMesh);
+                    this.segments.push(segmentMesh);
+                }
+            }
+
+            update() {
+                for (let i = this.segments.length - 1; i >= 0; i--) {
+                    const segment = this.segments[i];
+                    
+                    // Distância da gota até a linha de visão do mouse
+                    const distToRay = raycaster.ray.distanceToPoint(segment.position);
+
+                    // Interação física de Repulsão (Sopro)
+                    if (hasMouseMoved && distToRay < INTERACTION_RADIUS) {
+                        const influence = (1 - (distToRay / INTERACTION_RADIUS)); // 1 no centro, 0 na borda
+                        
+                        // Encontra o ponto mais próximo na linha do mouse para esta gota
+                        const closestPointOnRay = new THREE.Vector3();
+                        raycaster.ray.closestPointToPoint(segment.position, closestPointOnRay);
+
+                        // Vetor de empurrão: Da linha do mouse PARA a gota
+                        const pushVector = new THREE.Vector3().subVectors(segment.position, closestPointOnRay).normalize();
+                        
+                        // Se o vetor for zero (gota exatamente na linha), empurra aleatoriamente
+                        if (pushVector.lengthSq() === 0) pushVector.set(Math.random()-0.5, 0, Math.random()-0.5).normalize();
+
+                        // Aplica força de vento (X e Z)
+                        // Ignoramos Y no vento para focar no empurrão horizontal
+                        const pushStrength = MAX_WIND_FORCE * influence;
+                        
+                        segment.userData.windX = THREE.MathUtils.lerp(segment.userData.windX, pushVector.x * pushStrength, 0.1);
+                        segment.userData.windZ = THREE.MathUtils.lerp(segment.userData.windZ, pushVector.z * pushStrength, 0.1);
+                        
+                    } else {
+                        // Retorna gradualmente ao vento base
+                        segment.userData.windX = THREE.MathUtils.lerp(segment.userData.windX, WIND_VELOCITY_X_BASE, 0.03);
+                        segment.userData.windZ = THREE.MathUtils.lerp(segment.userData.windZ, 0, 0.03);
+                        
+                        // Retorna a rotação para 0 suavemente se não houver vento forte
+                        segment.material.rotation = THREE.MathUtils.lerp(segment.material.rotation, 0, 0.05);
+                    }
+
+                    segment.userData.speed += segment.userData.gravity;
+                    const currentSpeed = Math.max(segment.userData.speed, 0.1);
+
+                    // Atualiza posição
+                    segment.position.y -= currentSpeed;
+                    segment.position.x += segment.userData.windX;
+                    segment.position.z += segment.userData.windZ;
+                    
+                    // --- INCLINAÇÃO (Rotação) ---
+                    // Calcula o ângulo baseado na velocidade horizontal vs vertical
+                    const targetRotation = -Math.atan2(segment.userData.windX, currentSpeed);
+                    
+                    segment.material.rotation = THREE.MathUtils.lerp(segment.material.rotation, targetRotation, 0.2);
+
+                    if (segment.position.y <= 0) {
+                        this.hitGround(segment, i);
+                    }
+                }
+
+                if (this.segments.length === 0) {
+                    this.isDead = true;
+                }
+            }
+
+            hitGround(segment, index) {
+                ripples.push(new Ripple(segment.position.x, segment.position.z, this.intensity)); 
+                splashes.push(new Splash(segment.position.x, segment.position.z, this.intensity));
+                scene.remove(segment);
+                
+                // Importante: liberar a memória do material clonado
+                segment.material.dispose();
+                
+                this.segments.splice(index, 1);
+            }
+            
+            dispose() {
+                this.segments.forEach(s => {
+                    scene.remove(s);
+                    s.material.dispose();
+                });
+                this.segments.length = 0;
+            }
+        }
+
+        class Ripple {
+            constructor(x, z, intensity) {
+                this.group = new THREE.Group();
+                this.group.position.set(x, 0.2, z);
+                this.group.rotation.x = -Math.PI / 2;
+                this.rings = [];
+                
+                const curve = new THREE.EllipseCurve(0, 0, 1, 1, 0, 2 * Math.PI, false, 0);
+                const points = curve.getPoints(64);
+                const geometry = new THREE.BufferGeometry().setFromPoints(points);
+                
+                for(let i = 0; i < 3; i++) {
+                    const material = new THREE.LineBasicMaterial({ 
+                        color: 0xffffff, 
+                        transparent: true, 
+                        opacity: 1.0 - (i * 0.2)
+                    });
+                    const line = new THREE.LineLoop(geometry, material);
+                    line.scale.set(0.1, 0.1, 0.1);
+                    
+                    const sizeMultiplier = 1 + ((intensity - 1) * 0.5);
+                    const finalMaxSize = (25 + (Math.random() * 10)) * sizeMultiplier;
+
+                    line.userData = {
+                        growthRate: (0.3 + (Math.random() * 0.1)) * sizeMultiplier, 
+                        delay: i * 5,
+                        active: false,
+                        targetMax: finalMaxSize
+                    };
+                    this.rings.push(line);
+                    this.group.add(line);
+                }
+                scene.add(this.group);
+                this.age = 0;
+            }
+
+            update() {
+                this.age++;
+                let activeCount = 0;
+                this.rings.forEach((ring) => {
+                    if (this.age > ring.userData.delay) ring.userData.active = true;
+                    if (ring.userData.active) {
+                        const currentScale = ring.scale.x + ring.userData.growthRate;
+                        ring.scale.set(currentScale, currentScale, 1);
+                        ring.userData.growthRate *= 0.96;
+                        if (currentScale > ring.userData.targetMax * 0.8) ring.material.opacity -= 0.03;
+                        else ring.material.opacity -= 0.01;
+                        if (ring.material.opacity > 0) activeCount++;
+                    } else {
+                        activeCount++;
+                    }
+                });
+                if (activeCount === 0) this.dispose();
+            }
+
+            dispose() {
+                this.isDead = true;
+                scene.remove(this.group);
+                this.rings.forEach(r => { r.geometry.dispose(); r.material.dispose(); });
+            }
+        }
+
+        class Splash {
+            constructor(x, z, intensity) {
+                this.particles = [];
+                const particleCount = 6 + (intensity * 3); 
+                const geometry = new THREE.BufferGeometry();
+                geometry.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 0, 0.5, 0], 3));
+
+                for (let i = 0; i < particleCount; i++) {
+                    const material = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 1 });
+                    const mesh = new THREE.Line(geometry, material);
+                    mesh.position.set(x, 0.5, z);
+                    
+                    const angle = Math.random() * Math.PI * 2;
+                    const force = (Math.random() * 0.5 + 0.2) * (1 + intensity * 0.1);
+                    
+                    mesh.userData = {
+                        velocity: new THREE.Vector3(
+                            Math.cos(angle) * force + WIND_VELOCITY_X_BASE * 0.1, 
+                            Math.random() * 1.5 + 0.5 + (intensity * 0.2), 
+                            Math.sin(angle) * force
+                        ),
+                        gravity: 0.08
+                    };
+                    mesh.rotation.set(Math.random(), Math.random(), Math.random());
+                    scene.add(mesh);
+                    this.particles.push(mesh);
+                }
+            }
+
+            update() {
+                let activeParticles = 0;
+                this.particles.forEach(p => {
+                    if (p.position.y >= -5) {
+                        p.position.add(p.userData.velocity);
+                        p.userData.velocity.y -= p.userData.gravity;
+                        p.material.opacity -= 0.03;
+                        p.rotation.x += 0.1;
+                        if (p.material.opacity > 0) activeParticles++;
+                    }
+                });
+                if (activeParticles === 0) this.dispose();
+            }
+
+            dispose() {
+                this.isDead = true;
+                this.particles.forEach(p => { scene.remove(p); p.geometry.dispose(); p.material.dispose(); });
+            }
+        }
+
+        // --- FUNÇÕES (Helpers) ---
+
+        function setWindCursor() {
+            const cursorCanvas = document.createElement('canvas');
+            cursorCanvas.width = 32;
+            cursorCanvas.height = 32;
+            const ctx = cursorCanvas.getContext('2d');
+
+            ctx.font = '24px "Microsoft YaHei", sans-serif';
+            ctx.fillStyle = 'white'; // Branco puro, sem stroke
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            
+            ctx.fillText('风', 16, 16);
+
+            const dataURL = cursorCanvas.toDataURL();
+            document.body.style.cursor = `url(${dataURL}) 16 16, auto`;
+        }
+
+        function createSingleSegmentTemplate() {
+            if (singleSegmentTemplate) return;
+
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            const fontSize = 48; 
+            const padding = 20; 
+            
+            canvas.width = fontSize + padding;      
+            canvas.height = fontSize + padding;    
+
+            ctx.font = `bold ${fontSize}px "Microsoft YaHei", "SimHei", "Segoe UI", sans-serif`;
+            ctx.fillStyle = "white";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.shadowColor = "rgba(0,0,0,0.2)";
+            ctx.shadowBlur = 4;
+            ctx.fillText("雨", canvas.width / 2, canvas.height / 2); 
+
+            const texture = new THREE.CanvasTexture(canvas);
+            texture.minFilter = THREE.LinearFilter;
+            
+            const material = new THREE.SpriteMaterial({ 
+                map: texture, 
+                transparent: true, 
+                opacity: 1
+            });
+            
+            const sprite = new THREE.Sprite(material);
+            const scale = 0.6; 
+            sprite.scale.set(canvas.width * scale * 0.1, canvas.height * scale * 0.1, 1);
+            
+            sprite.userData.segmentHeight = sprite.scale.y;
+            
+            singleSegmentTemplate = sprite;
+        }
+
+        function onDocumentMouseMove(event) {
+            hasMouseMoved = true;
+            const rect = renderer.domElement.getBoundingClientRect();
+            
+            mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+            mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+
+            // Atualiza raio para física
+            raycaster.setFromCamera(mouse, camera);
+        }
+
+        function onDocumentMouseDown(event) {
+            event.preventDefault();
+            const rect = renderer.domElement.getBoundingClientRect();
+            mouse.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+            mouse.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+
+            raycaster.setFromCamera(mouse, camera);
+            const intersectionPoint = new THREE.Vector3();
+            const result = raycaster.ray.intersectPlane(floorPlane, intersectionPoint);
+
+            if (result) {
+                const drop = new RainDrop(intersectionPoint.x, intersectionPoint.z, 3);
+                // Respeitando a nova lógica de clonagem de material
+                drop.segments.forEach(s => { s.position.y = 60; s.userData.speed = 0; });
+                rainDrops.push(drop);
+            }
+        }
+
+        // --- INIT e ANIMATE ---
+
+        function init() {
+            setWindCursor();
+
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x00aecd);
+            scene.fog = new THREE.FogExp2(0x00aecd, 0.0025);
+
+            camera = new THREE.PerspectiveCamera(60, EXPORT_ASPECT, 1, 1000);
+            camera.position.set(0, 120, 220);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            renderer.setPixelRatio(window.devicePixelRatio); 
+            renderer.setSize(EXPORT_WIDTH, EXPORT_HEIGHT);
+            camera.aspect = EXPORT_ASPECT;
+            camera.updateProjectionMatrix();
+            
+            document.body.appendChild(renderer.domElement);
+
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.dampingFactor = 0.05;
+            controls.maxPolarAngle = Math.PI / 2 - 0.02;
+            controls.minDistance = 20;
+            controls.maxDistance = 500;
+
+            const gridHelper = new THREE.GridHelper(RAIN_RANGE * 4, 30, 0xffffff, 0xffffff);
+            gridHelper.material.opacity = 0.15; 
+            gridHelper.material.transparent = true;
+            scene.add(gridHelper);
+            
+            createSingleSegmentTemplate(); 
+            
+            // --- Inicializar Emissores Fixos ---
+            const numEmitters = 80; 
+            for (let i = 0; i < numEmitters; i++) {
+                const x = (Math.random() - 0.5) * RAIN_RANGE;
+                const z = (Math.random() - 0.5) * RAIN_RANGE;
+                emitters.push(new RainEmitter(x, z));
+            }
+            
+            renderer.domElement.addEventListener('pointerdown', onDocumentMouseDown);
+            renderer.domElement.addEventListener('pointermove', onDocumentMouseMove);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            if (!renderer || !scene || !camera) return;
+
+            controls.update();
+
+            // --- Gerenciamento dos Emissores Fixos ---
+            // Não usamos mais mouseSpeed para frequência, apenas mouseMoved ou não para simplificar
+            // Se mouse move, aumenta um pouco a frequência (tempestade), senão fica idle
+            const targetInterval = hasMouseMoved ? FRAMES_PER_DROP_STORM : FRAMES_PER_DROP_IDLE;
+            
+            emitters.forEach(emitter => {
+                if (emitter.update(targetInterval)) {
+                    rainDrops.push(new RainDrop(emitter.x, emitter.z));
+                }
+            });
+
+            for (let i = rainDrops.length - 1; i >= 0; i--) {
+                rainDrops[i].update();
+                if (rainDrops[i].isDead) rainDrops.splice(i, 1);
+            }
+            for (let i = ripples.length - 1; i >= 0; i--) {
+                ripples[i].update();
+                if (ripples[i].isDead) ripples.splice(i, 1);
+            }
+            for (let i = splashes.length - 1; i >= 0; i--) {
+                splashes[i].update();
+                if (splashes[i].isDead) splashes.splice(i, 1);
+            }
+            
+            // Reseta estado de movimento do mouse (precisa mover continuamente para manter a tempestade)
+            hasMouseMoved = false;
+
+            renderer.render(scene, camera);
+        }
+
+        try {
+            init();
+            animate();
+            console.log("Animação iniciada com sucesso.");
+        } catch (error) {
+            console.error("Erro ao iniciar:", error);
+        }
+    </script>
+</body>
+</html>
